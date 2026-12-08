@@ -34,9 +34,16 @@ def test_index_served(db):
 
 
 def test_static_assets_served(db):
+    html = request(get_app(), "GET", "/")
+    assert "filter-from" in html.text
+    assert "filter-to" in html.text
+    assert "filter-reset" in html.text
+    assert "timeline-empty" in html.text
     js = request(get_app(), "GET", "/app.js")
     assert js.status == 200
     assert "loadDashboard" in js.text
+    assert "rangeQuery" in js.text
+    assert "Specialty:" in js.text
     css = request(get_app(), "GET", "/style.css")
     assert css.status == 200
     assert "bar-fill" in css.text

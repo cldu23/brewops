@@ -1,7 +1,16 @@
 """Read and write queries. All timestamps are naive local time strings."""
 
 import sqlite3
+from datetime import date, timedelta
 from typing import Any
+
+
+def _range_bounds(date_from: str | None, date_to: str | None) -> tuple[str | None, str | None]:
+    """Return (start, end_exclusive): 'YYYY-MM-DD HH:MM:SS' strings or None each.
+    The end is midnight of the day AFTER date_to, so the whole end day is included."""
+    start = f"{date_from} 00:00:00" if date_from else None
+    end = (date.fromisoformat(date_to) + timedelta(days=1)).isoformat() + " 00:00:00" if date_to else None
+    return start, end
 
 
 def get_machines(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -65,47 +74,138 @@ def insert_maintenance(
     return cur.lastrowid
 
 
-def get_stats(conn: sqlite3.Connection) -> dict[str, Any]:
+def get_stats(conn: sqlite3.Connection, date_from: str | None = None, date_to: str | None = None) -> dict[str, Any]:
     """Dashboard numbers: totals, per-drink, per-day."""
-    total = conn.execute("SELECT COUNT(*) AS n FROM brew_events").fetchone()["n"]
+    start, end = _range_bounds(date_from, date_to)
+
+    # total_brews
+    where_clauses = []
+    params = []
+    if start:
+        where_clauses.append("timestamp >= ?")
+        params.append(start)
+    if end:
+        where_clauses.append("timestamp < ?")
+        params.append(end)
+    where_sql = " AND ".join(where_clauses)
+    total_query = "SELECT COUNT(*) AS n FROM brew_events"
+    if where_sql:
+        total_query += " WHERE " + where_sql
+    total = conn.execute(total_query, params).fetchone()["n"]
+
+    # per_drink - range conditions go in the ON clause to preserve zero-count drinks
+    join_conditions = "be.drink_type = dt.name"
+    if start:
+        join_conditions += " AND be.timestamp >= ?"
+    if end:
+        join_conditions += " AND be.timestamp < ?"
+    drink_params = []
+    if start:
+        drink_params.append(start)
+    if end:
+        drink_params.append(end)
     per_drink = [
         dict(r)
         for r in conn.execute(
-            """
+            f"""
             SELECT dt.name, dt.label, COUNT(be.id) AS count
             FROM drink_types dt
-            LEFT JOIN brew_events be ON be.drink_type = dt.name
+            LEFT JOIN brew_events be ON {join_conditions}
             GROUP BY dt.id
             ORDER BY dt.id
-            """
+            """,
+            drink_params
         )
     ]
-    per_day = [
-        dict(r)
-        for r in conn.execute(
-            """
+
+    # per_day
+    per_day_where = []
+    per_day_params = []
+    if start:
+        per_day_where.append("timestamp >= ?")
+        per_day_params.append(start)
+    if end:
+        per_day_where.append("timestamp < ?")
+        per_day_params.append(end)
+    per_day_where_sql = " AND ".join(per_day_where)
+    per_day_query = """
             SELECT DATE(timestamp) AS day, COUNT(*) AS count
-            FROM brew_events
+            FROM brew_events"""
+    if per_day_where_sql:
+        per_day_query += " WHERE " + per_day_where_sql
+    per_day_query += """
             GROUP BY DATE(timestamp)
             ORDER BY day
             """
-        )
+    per_day = [
+        dict(r)
+        for r in conn.execute(per_day_query, per_day_params)
     ]
     return {"total_brews": total, "per_drink": per_drink, "per_day": per_day}
 
 
-def get_machine_health(conn: sqlite3.Connection, machine_id: int) -> dict[str, Any] | None:
+def get_machine_health(conn: sqlite3.Connection, machine_id: int, date_from: str | None = None, date_to: str | None = None) -> dict[str, Any] | None:
     """Machine card: brew activity plus maintenance history."""
     machine = get_machine(conn, machine_id)
     if machine is None:
         return None
-    brews = conn.execute(
+
+    start, end = _range_bounds(date_from, date_to)
+
+    # brew_count - filtered by date range
+    brew_where = []
+    brew_params = [machine_id]
+    brew_where.append("machine_id = ?")
+    if start:
+        brew_where.append("timestamp >= ?")
+        brew_params.append(start)
+    if end:
+        brew_where.append("timestamp < ?")
+        brew_params.append(end)
+    brew_where_sql = " AND ".join(brew_where)
+
+    brew_count_result = conn.execute(
+        f"""
+        SELECT COUNT(*) AS count
+        FROM brew_events WHERE {brew_where_sql}
+        """,
+        brew_params,
+    ).fetchone()
+
+    # last_brew - all-time, not filtered
+    last_brew_result = conn.execute(
         """
-        SELECT COUNT(*) AS count, MAX(timestamp) AS last_brew
+        SELECT MAX(timestamp) AS last_brew
         FROM brew_events WHERE machine_id = ?
         """,
         (machine_id,),
     ).fetchone()
+
+    # specialty - most common drink in range (ties broken alphabetically by name)
+    specialty_params = [machine_id]
+    specialty_where = ["b.machine_id = ?"]
+    if start:
+        specialty_where.append("b.timestamp >= ?")
+        specialty_params.append(start)
+    if end:
+        specialty_where.append("b.timestamp < ?")
+        specialty_params.append(end)
+    specialty_where_sql = " AND ".join(specialty_where)
+
+    specialty_row = conn.execute(
+        f"""
+        SELECT dt.label, COUNT(*) AS count
+        FROM brew_events b
+        JOIN drink_types dt ON dt.name = b.drink_type
+        WHERE {specialty_where_sql}
+        GROUP BY dt.id
+        ORDER BY count DESC, dt.name ASC
+        LIMIT 1
+        """,
+        specialty_params,
+    ).fetchone()
+
+    # last_maintenance and recent_errors - all-time, not filtered
     last_maintenance = conn.execute(
         """
         SELECT type, timestamp, note, error_code
@@ -127,9 +227,11 @@ def get_machine_health(conn: sqlite3.Connection, machine_id: int) -> dict[str, A
             (machine_id,),
         )
     ]
+
     return machine | {
-        "brew_count": brews["count"],
-        "last_brew": brews["last_brew"],
+        "brew_count": brew_count_result["count"],
+        "last_brew": last_brew_result["last_brew"],
+        "specialty": {"label": specialty_row["label"], "count": specialty_row["count"]} if specialty_row else None,
         "last_maintenance": dict(last_maintenance) if last_maintenance else None,
         "recent_errors": recent_errors,
     }

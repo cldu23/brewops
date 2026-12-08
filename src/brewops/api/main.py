@@ -2,11 +2,11 @@
 
 import sqlite3
 from contextlib import asynccontextmanager, closing
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import uvicorn
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -54,6 +54,31 @@ def parse_timestamp(value: str) -> str:
     return ts.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def date_range(
+    date_from: str | None = Query(None, alias="from"),
+    date_to: str | None = Query(None, alias="to"),
+) -> tuple[str | None, str | None]:
+    """Parse and validate date range parameters. Treat empty string as not set."""
+    if date_from == "":
+        date_from = None
+    if date_to == "":
+        date_to = None
+
+    # Validate both dates
+    for date_str in [date_from, date_to]:
+        if date_str:
+            try:
+                date.fromisoformat(date_str)
+            except ValueError:
+                raise HTTPException(422, "'from' and 'to' must be YYYY-MM-DD")
+
+    # Check that from is not after to
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(422, "'from' must not be after 'to'")
+
+    return date_from, date_to
+
+
 class BrewIn(BaseModel):
     machine_id: int
     drink_type: str
@@ -71,8 +96,12 @@ class MaintenanceIn(BaseModel):
 
 
 @app.get("/api/stats")
-def stats(conn: sqlite3.Connection = Depends(get_db)):
-    return queries.get_stats(conn)
+def stats(
+    conn: sqlite3.Connection = Depends(get_db),
+    dates: tuple[str | None, str | None] = Depends(date_range),
+):
+    date_from, date_to = dates
+    return queries.get_stats(conn, date_from, date_to)
 
 
 @app.get("/api/machines")
@@ -81,8 +110,13 @@ def machines(conn: sqlite3.Connection = Depends(get_db)):
 
 
 @app.get("/api/machines/{machine_id}")
-def machine_health(machine_id: int, conn: sqlite3.Connection = Depends(get_db)):
-    health = queries.get_machine_health(conn, machine_id)
+def machine_health(
+    machine_id: int,
+    conn: sqlite3.Connection = Depends(get_db),
+    dates: tuple[str | None, str | None] = Depends(date_range),
+):
+    date_from, date_to = dates
+    health = queries.get_machine_health(conn, machine_id, date_from, date_to)
     if health is None:
         raise HTTPException(404, f"no machine with id {machine_id}")
     return health
