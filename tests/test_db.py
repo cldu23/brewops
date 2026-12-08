@@ -65,6 +65,24 @@ def test_machine_health(conn):
     assert health["recent_errors"][0]["error_code"] == "E42"
 
 
+def test_machine_health_specialty(conn):
+    insert_brew(conn, 1, "latte", "2026-06-01 08:00:00", 44.0, 88.0, "csv")
+    insert_brew(conn, 1, "espresso", "2026-06-01 09:00:00", 27.0, 92.0, "csv")
+    insert_brew(conn, 1, "espresso", "2026-06-01 10:00:00", 27.0, 92.0, "csv")
+    # machine 2: a tie between latte and espresso breaks on drink key
+    insert_brew(conn, 2, "latte", "2026-06-01 08:00:00", 44.0, 88.0, "csv")
+    insert_brew(conn, 2, "espresso", "2026-06-01 09:00:00", 27.0, 92.0, "csv")
+    conn.commit()
+
+    assert get_machine_health(conn, 1)["specialty"] == {
+        "name": "espresso",
+        "label": "Espresso",
+        "count": 2,
+    }
+    assert get_machine_health(conn, 2)["specialty"]["name"] == "espresso"
+    assert get_machine_health(conn, 3)["specialty"] is None
+
+
 def test_machine_health_unknown_machine(conn):
     assert get_machine_health(conn, 999) is None
 
